@@ -10,7 +10,7 @@ import rospy
 from geometry_msgs.msg import Point, PoseStamped, Twist
 from std_msgs.msg import Empty
 from visualization_msgs.msg import Marker
-from tf import transformations
+from tf import transformations as tf_trans
 
 # -----------------------------
 # Parameters (keep all user-tunable values here)
@@ -21,7 +21,7 @@ from tf import transformations
 # TODO: Replace the default goal with your own 2D target in the odom/world frame.
 # Example: GOAL_POSITION = np.array([1.5, -1.0], dtype=float)
 # Hint: choose a point that is reachable, within the range of mocap and easy to observe in RViz.
-GOAL_POSITION = np.array([3.0, -2.0], dtype=float)
+GOAL_POSITION = np.array([5.5, -1.2], dtype=float)
 
 # DO NOT CHANGE below parameters unless you know what you are doing.
 MAX_SPEED = 0.15
@@ -73,10 +73,33 @@ def transform_to_bebop_frame(pose_msg, target_world_point):
       relative_world = target_world - drone_world
       relative_body  = R_drone.T * relative_world
     """
+    
+    drone_world = np.array([pose_msg.position.x, pose_msg.position.y])
+    target_world_2d = np.array([target_world_point[0], target_world_point[1]])
+    relative_world = target_world_2d - drone_world
+
+    q = [
+        pose_msg.orientation.x,
+        pose_msg.orientation.y,
+        pose_msg.orientation.z,
+        pose_msg.orientation.w
+    ]
+
+    _, _, yaw = tf_trans.euler_from_quaternion(q)
+
+    cos_y = np.cos(yaw)
+    sin_y = np.sin(yaw)
+    
+    R_T = np.array([
+        [ cos_y,  sin_y],
+        [-sin_y,  cos_y]
+    ])
+
+    relative_body = R_T.dot(relative_world)
     # Student task: implement the frame transform here.
     # Replace the placeholder with the formula above.
     # Hint: the final output should be a 2D vector [vx, vy] in the drone frame.
-    return np.zeros(2, dtype=float)
+    return relative_body
 
 
 def pid_controller(error, dt, kp, ki, kd):
@@ -93,15 +116,27 @@ def pid_controller(error, dt, kp, ki, kd):
     """
     global last_error, integral_error
 
+    if dt <= 0:
+        return np.zeros_like(error, dtype=float)
+
+
+    integral_error += error * dt
+
+    der_error = (error - last_error)/dt
+
+    u = kp * error + ki * integral_error + kd * der_error
+
+    last_error = error.copy()
+
     # Student task: write the discrete PID controller here.
     # Keep the error history in the global variables so the next control step can
     # compare against the previous error value.
-    return np.zeros_like(error, dtype=float)
+    return u
 
 
 def transform_body_velocity_to_world(pose_msg, velocity_body):
     """TODO: Rotate a body-frame velocity into the world/odom frame for RViz.
-
+target_world_point
     Hints for students:
       1. Build the drone rotation matrix from the quaternion in pose_msg.
       2. Treat the commanded planar velocity as [vx, vy, 0] in the body frame.
@@ -110,7 +145,27 @@ def transform_body_velocity_to_world(pose_msg, velocity_body):
     """
     # Student task: convert the body-frame velocity to world coordinates here.
     # This only needs to return a 2D vector for plotting in RViz.
-    return np.zeros(2, dtype=float)
+
+    q = [
+        pose_msg.orientation.x,
+        pose_msg.orientation.y,
+        pose_msg.orientation.z,
+        pose_msg.orientation.w
+    ]
+
+    _, _, yaw = tf_trans.euler_from_quaternion(q)
+
+    cos_y = np.cos(yaw)
+    sin_y = np.sin(yaw)
+    
+    R = np.array([
+    [cos_y, -sin_y],
+    [sin_y,  cos_y]
+    ])
+
+    velocity_world = R.dot(velocity_body)
+
+    return velocity_world
 
 
 def publish_empty_msg(pub):

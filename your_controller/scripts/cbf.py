@@ -7,7 +7,7 @@ import sensor_msgs.point_cloud2 as pcl2
 from geometry_msgs.msg import PoseStamped, Twist, Point
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Empty
-from tf import transformations
+from tf import transformations as tf_trans
 from visualization_msgs.msg import Marker
 
 # ------------------------------------------------------------
@@ -24,7 +24,7 @@ from visualization_msgs.msg import Marker
 # TODO: Replace the default goal with your own 2D target in the odom/world frame.
 # Example: GOAL_POSITION = np.array([1.5, -1.0], dtype=float)
 # Hint: choose a point that is reachable, within the range of mocap and easy to observe in RViz.
-GOAL_POSITION = np.array([3.0, -2.0], dtype=float)
+GOAL_POSITION = np.array([5.6, -2.9], dtype=float)
 
 # DO NOT change the following parameters unless you are tuning your own controller.
 MAX_SPEED = 0.15
@@ -37,6 +37,8 @@ TAKEOFF_WAIT_TIMEOUT = 15.0
 POST_TAKEOFF_DELAY = 3.0
 PUBLISH_RATE_HZ = 5.0
 
+DEBUG_MODE = False
+
 # Student task 2: tune the barrier parameters for your own obstacle setup.
 # These values affect how strongly the drone is attracted to the goal and how far it
 # stays away from nearby obstacles.
@@ -46,10 +48,10 @@ PUBLISH_RATE_HZ = 5.0
 #   - ALPHA: control strength of the barrier constraint
 #   - K_ATT: how strongly the controller moves toward the goal
 #   - K_NEAR_OBSTACLES: how many closest obstacle points to keep for the QP to reduce solve time
-D_OBS = ...  # safety margin (meters) in the barrier function h (h = || x - x_obs ||**2 - D_OBS**2)
-ALPHA = ...  # alpha in CBF constraint: dh/dt + alpha * h >= 0
-K_ATT = ...  # attraction gain toward the goal for goal-seeking velocity (v_des = K_ATT * (x_goal - x_drone))
-K_NEAR_OBSTACLES = ...  # number of closest obstacle points to keep for the QP to reduce solve time
+D_OBS = 0.3  # safety margin (meters) in the barrier function h (h = || x - x_obs ||**2 - D_OBS**2)
+ALPHA = 1  # alpha in CBF constraint: dh/dt + alpha * h >= 0
+K_ATT = 0.3  # attraction gain toward the goal for goal-seeking velocity (v_des = K_ATT * (x_goal - x_drone))
+K_NEAR_OBSTACLES = 10 # number of closest obstacle points to keep for the QP to reduce solve time
 
 # DO NOT change the following global variables unless you are debugging the code.
 latest_obstacle_cloud = None
@@ -163,9 +165,33 @@ def transform_to_bebop_frame(pose_msg, target_world_point):
       relative_world = target_world - drone_world
       relative_body  = R_drone.T * [relative_world_x, relative_world_y, 0]
     """
+
+    drone_world = np.array([pose_msg.position.x, pose_msg.position.y])
+    target_world_2d = np.array([target_world_point[0], target_world_point[1]])
+    relative_world = target_world_2d - drone_world
+
+    q = [
+        pose_msg.orientation.x,
+        pose_msg.orientation.y,
+        pose_msg.orientation.z,
+        pose_msg.orientation.w
+    ]
+
+    _, _, yaw = tf_trans.euler_from_quaternion(q)
+
+    cos_y = np.cos(yaw)
+    sin_y = np.sin(yaw)
+
+    R_T = np.array([
+        [ cos_y,  sin_y],
+        [-sin_y,  cos_y]
+    ])
+
+    relative_body = R_T.dot(relative_world)
     # Student task: implement the frame conversion here.
     # The output should be a 2D vector in the drone's local frame.
-    return np.zeros(2, dtype=float)
+    return relative_body
+
 
 
 def transform_velocity_to_bebop_frame(pose_msg, velocity_world):
@@ -179,8 +205,31 @@ def transform_velocity_to_bebop_frame(pose_msg, velocity_world):
 
     This is the same idea used in the PID task when commands are published to the drone.
     """
+
+    q = [
+        pose_msg.orientation.x,
+        pose_msg.orientation.y,
+        pose_msg.orientation.z,
+        pose_msg.orientation.w
+    ]
+
+    _, _, yaw = tf_trans.euler_from_quaternion(q)
+
+    cos_y = np.cos(yaw)
+    sin_y = np.sin(yaw)
+
+    R_T = np.array([
+    [cos_y, sin_y],
+    [-sin_y,  cos_y]
+    ])
+
+    velocity_body = R_T.dot(velocity_world)
+
+    return velocity_body
+
+
     # Student task: implement the transform from world velocity to body velocity.
-    return np.zeros(2, dtype=float)
+    
 
 
 def filter_nearest_obstacles(current_pos, obstacles, k=K_NEAR_OBSTACLES):
@@ -224,26 +273,46 @@ def cbf_controller(current_pos, goal_pos, obstacles, k_att=K_ATT, d_obs=D_OBS, a
     # Handle empty data and keep only the nearby obstacles you want to consider
     # To avoid excessive computation, you can filter the obstacles to only 
     # the closest K points with filter_nearest_obstacles() function.
-    obstacles = ...
+    obstacles = np.asarray(obstacles, dtype=float)
+    obstacles = filter_nearest_obstacles(current_pos, obstacles, k=K_NEAR_OBSTACLES)
 
     # Student task - define the goal-attraction term.
-    v_des = np.zeros(2, dtype=float)
+    v_des = k_att * (goal_pos[:2] - current_pos[:2])
+
 
     # Student task - form the CBF optimization.
     # Create the decision variable, objective, and constraints for the barrier problem.
-    v = ...  # Decision variable for the velocity command
-    cost = ... # Objective function to minimize the difference from v_des
+    v = cp.Variable(2)  # Decision variable for the velocity command
+    cost = cp.Minimize(cp.sum_squares(v - v_des)) # Objective function to minimize the difference from v_des
     constraints = [] # List of constraints to enforce safety with respect to obstacles
     
     # Add the CBF constraints for each nearby obstacle.
     for obs in obstacles:
+
+        relative = current_pos[:2] - obs[:2]
+
+        distance = np.linalg.norm(relative)
+
+        h = distance - d_obs
+
+        grad_h = relative / (distance + 1e-9)
+
+        constraints.append(grad_h @ v + alpha * h >= 0)
+
+        rospy.loginfo_throttle(
+        1.0,
+        "Drone: %s | Obstacle: %s | Gradient: %s",
+        np.round(current_pos[:2], 2),
+        np.round(obs[:2], 2),
+        np.round(grad_h, 2)
+        )   
         # Compute the relative position and distance to the obstacle
         # Formulate the CBF constraint and append it to the constraints list
-        ...
-    
+     
     # Solve the optimization and recover the final safe velocity.
     if constraints:
-        problem = cp.Problem(cp.Minimize(cost), constraints)
+        #problem = cp.Problem(cp.Minimize(cost), constraints)
+        problem = cp.Problem(cost, constraints)
         try:
             problem.solve(solver=cp.ECOS, verbose=False)
         except Exception:
@@ -251,7 +320,8 @@ def cbf_controller(current_pos, goal_pos, obstacles, k_att=K_ATT, d_obs=D_OBS, a
         if v.value is not None:
             u = np.asarray(v.value, dtype=float).reshape(2)
         else:
-            u = v_des.copy()
+            rospy.logerr("CBF optimization failed!")
+            u = np.zeros(2)
     else:
         u = v_des.copy()
 
@@ -260,6 +330,12 @@ def cbf_controller(current_pos, goal_pos, obstacles, k_att=K_ATT, d_obs=D_OBS, a
     if norm > max_speed and norm > 1e-12:
         u = (u / norm) * max_speed
 
+    rospy.loginfo_throttle(
+    1.0,
+    "v_des=%s | v_safe=%s",
+    np.round(v_des, 3),
+    np.round(u, 3)
+    )
     return u
 
 
@@ -337,7 +413,8 @@ def drone_pose_callback(msg):
     twist_msg.angular.x = 0.0
     twist_msg.angular.y = 0.0
     twist_msg.angular.z = 0.0
-    velocity_pub.publish(twist_msg)
+    if not DEBUG_MODE:
+        velocity_pub.publish(twist_msg)
 
     # Match the PID visualizer: draw the drone pose marker and control arrow in odom.
     visualize_drone_pose(drone_pos)

@@ -69,6 +69,7 @@ class CircularObstaclePublisher:
         return pcl2.create_cloud_xyz32(header, points)
 
     def callback(self, *msgs):
+        #rospy.loginfo('IM HERE')
         if len(msgs) != len(self.publishers):
             rospy.logwarn(
                 'Received %d obstacle poses, but there are %d publishers. Skipping this callback.',
